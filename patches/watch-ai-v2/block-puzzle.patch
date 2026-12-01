@@ -1,0 +1,132 @@
+--- a/tests/e2e/ai_driver.gd
++++ b/tests/e2e/ai_driver.gd
+@@ -17,13 +17,11 @@
+ ## decide between running a level and reporting UNSUPPORTED, so adding a driving
+ ## skill below and adding its type here is the single step that widens coverage.
+ ##
+-## Not yet here: "Block Puzzle" (needs towing a block to a colour-matched slot,
+-## and delivery ORDER matters because a delivered block occupies its cell), and
+-## "Light Puzzle" (needs a beam solver before there is anywhere meaningful to
+-## drive).
++## Block Puzzle is experimental: the driver can make reachable deliveries,
++## but does not search across delivery orders. Light Puzzle is unsupported.
+ const SUPPORTED_LEVEL_TYPES := [
+ 	"Checkpoint Race", "Elimination Race", "Fuel Collection", "Finish Orb",
+-	"Soccer",
++	"Soccer", "Block Puzzle",
+ ]
+ 
+ ## Types whose target is a fixed, ordered ring of checkpoints, versus those whose
+@@ -1085,6 +1083,8 @@
+ 	_check_stuck(delta)
+ 	if _level_type == "Soccer":
+ 		_update_soccer_magnet(delta)
++	elif _level_type == "Block Puzzle":
++		_update_block_magnet(delta)
+ 	if _goal_mode == "ring":
+ 		_update_checkpoint_tracking()
+ 		_update_toggle_plan(delta)
+@@ -1106,6 +1106,8 @@
+ ## is left -- on a fuel level the orb is gated shut until then anyway, so heading
+ ## for it early would just park the car on a closed door.
+ func _pick_goal_node() -> Node:
++	if _level_type == "Block Puzzle":
++		return _pick_block_goal()
+ 	if _level_type == "Soccer":
+ 		var button := _next_gate_button()
+ 		if button != null:
+@@ -1133,6 +1135,82 @@
+ 	return _available_finish_orb()
+ 
+ 
++## Prefer a matching reachable delivery. If a shut gate prevents towing,
++## open the current controls without cargo and reevaluate on the new graph.
++func _pick_block_goal() -> Node:
++	var attached := car.get("_attached_mirror") as Node2D
++	if is_instance_valid(attached):
++		return _slot_for_block(attached, car.global_position)
++	var best: Node2D
++	var best_distance := INF
++	var fallback: Node2D
++	var fallback_distance := INF
++	for block in level.get("_blocks"):
++		if not is_instance_valid(block) or block.is_attached() or _block_in_satisfied_slot(block):
++			continue
++		if _slot_for_block(block, block.global_position) == null:
++			continue
++		var pickup: Dictionary = _free_navigator.find_route(car.global_position, block.global_position)
++		var distance: float = car.global_position.distance_squared_to(block.global_position)
++		if not pickup["ok"]:
++			# A connected corridor can fail the string-pull/centroid clearance
++			# check at one corner. Save it only as a last resort for the EMPTY
++			# car, never for a tow and never for a disconnected route.
++			if pickup["source"] == "unvalidated" and pickup["waypoints"].size() > 1 and distance < fallback_distance:
++				fallback = block
++				fallback_distance = distance
++			continue
++		if distance < best_distance:
++			best = block
++			best_distance = distance
++	if best != null:
++		return best
++	var button := _next_gate_button()
++	if button != null:
++		return button
++	return fallback if fallback != null else _available_finish_orb()
++
++
++func _block_in_satisfied_slot(block: Node2D) -> bool:
++	for slot in level.get("_block_placements"):
++		if is_instance_valid(slot) and slot.is_satisfied() and block in slot.get("_overlapping_blocks"):
++			return true
++	return false
++
++
++func _slot_for_block(block: Node2D, origin: Vector2) -> Node2D:
++	var best: Node2D
++	var best_distance := INF
++	for slot in level.get("_block_placements"):
++		if not is_instance_valid(slot) or slot.get("color_id") != block.get("color_id") or slot.is_satisfied():
++			continue
++		var distance: float = origin.distance_squared_to(slot.global_position)
++		if distance < best_distance and _tow_navigator.find_route(origin, slot.global_position)["ok"]:
++			best = slot
++			best_distance = distance
++	return best
++
++
++func _update_block_magnet(delta: float) -> void:
++	if _magnet_press_held:
++		Input.action_release("action_1")
++		_magnet_press_held = false
++	_magnet_toggle_cooldown = maxf(0.0, _magnet_toggle_cooldown - delta)
++	var armed := bool(car.get("_magnet_enabled"))
++	var attached := car.get("_attached_mirror") as Node2D
++	if is_instance_valid(attached):
++		if not is_instance_valid(_goal_node) or not _goal_node in level.get("_block_placements"):
++			return
++		if attached.global_position.distance_to(_goal_node.global_position) <= 30.0 and absf(car.get_current_speed()) <= 70.0:
++			_toggle_magnet()
++		return
++	var fetching: bool = is_instance_valid(_goal_node) and _goal_node in level.get("_blocks")
++	if fetching and not armed and car.global_position.distance_to(_goal_node.global_position) <= MAGNET_ARM_DISTANCE:
++		_toggle_magnet()
++	elif not fetching and armed:
++		_toggle_magnet()
++
++
+ func _next_gate_button() -> Node2D:
+ 	var best: Node2D = null
+ 	var best_distance := INF
+@@ -1724,6 +1802,11 @@
+ 		target_speed = minf(target_speed, 130.0)
+ 	target_speed = minf(target_speed, _arrival_speed_cap())
+ 	target_speed = minf(target_speed, _redirect_speed_cap())
++	if _level_type == "Block Puzzle" and is_instance_valid(_goal_node):
++		if _goal_node in level.get("_block_placements"):
++			target_speed = minf(target_speed, clampf(car.global_position.distance_to(_goal_pos) - 15.0, 30.0, 210.0))
++		elif _goal_node in level.get("_blocks"):
++			target_speed = minf(target_speed, clampf(car.global_position.distance_to(_goal_pos), 55.0, 215.0))
+ 
+ 	# Apply throttle / braking / drift inputs
+ 	_apply_throttle_inputs(heading_error, target_speed)
